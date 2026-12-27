@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math/big"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -25,16 +24,23 @@ var (
 type Client struct {
 	issuer, audience, subject string
 	http                      *http.Client
+	keys                      keyCache
+}
+
+// loopbackHTTP ignores proxy settings and never follows redirects.
+func loopbackHTTP() *http.Client {
+	return &http.Client{
+		Transport:     &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 16384},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 // NewDemo accepts only the known issuer and audience pairs.
 func NewDemo(issuer, audience string) (*Client, error) {
 	for _, realm := range []string{"east", "west"} {
 		if issuer == "http://127.0.0.1:8081/"+realm && audience == realm+"-web" {
-			return &Client{issuer, audience, realm + "-alice", &http.Client{
-				Transport:     &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 16384},
-				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			}}, nil
+			return &Client{issuer: issuer, audience: audience, subject: realm + "-alice",
+				http: loopbackHTTP(), keys: keyCache{now: time.Now}}, nil
 		}
 	}
 	return nil, ErrDenied
@@ -103,27 +109,6 @@ func decode(value string) ([]byte, bool) {
 	return data, err == nil && base64.RawURLEncoding.EncodeToString(data) == value
 }
 
-func (c *Client) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	var set struct {
-		Keys []struct{ Kty, Alg, Kid, N, E, Use string }
-	}
-	if err := c.get(ctx, "/keys", "", &set); err != nil {
-		return nil, err
-	}
-	if len(set.Keys) != 1 {
-		return nil, ErrDenied
-	}
-	k := set.Keys[0]
-	if k.Kid != kid || k.Kty != "RSA" || k.Alg != "RS256" || k.E != "AQAB" || (k.Use != "" && k.Use != "sig") {
-		return nil, ErrDenied
-	}
-	b, ok := decode(k.N)
-	if !ok || len(b) != 256 || b[0] < 128 || b[255]%2 == 0 {
-		return nil, ErrDenied
-	}
-	return &rsa.PublicKey{N: new(big.Int).SetBytes(b), E: 65537}, nil
-}
-
 // UserInfo checks an opaque access token at this client's fixed issuer.
 func (c *Client) UserInfo(ctx context.Context, access string) (Identity, error) {
 	if c == nil || c.http == nil || ctx == nil || len(access) != 43 {
@@ -160,7 +145,7 @@ func (c *Client) get(ctx context.Context, path, access string, out any) error {
 		return ErrUnavailable
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 500 {
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 		return ErrUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
