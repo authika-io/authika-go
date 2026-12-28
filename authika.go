@@ -156,6 +156,11 @@ func (c *Client) check(ctx context.Context, idToken, nonce string) (string, erro
 	issued, issuedOK := seconds(claims["iat"])
 	expires, expiresOK := seconds(claims["exp"])
 	now := time.Now().Unix()
+	if value, present := claims["nbf"]; present {
+		if starts, ok := seconds(value); !ok || starts > now+clockSkew {
+			return "", ErrDenied
+		}
+	}
 	if !valid || !issuedOK || !expiresOK || claims["iss"] != c.issuer || sole != c.audience || claims["nonce"] != nonce ||
 		issued > now+clockSkew || expires <= now || expires <= issued || expires-issued > maxTokenLifetime {
 		return "", ErrDenied
