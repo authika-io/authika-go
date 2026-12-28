@@ -13,7 +13,44 @@ go mod edit -replace github.com/authika-io/authika-go=../authika-go
 go get github.com/authika-io/authika-go
 ```
 
-## Check a sign-in
+## Sign in
+
+```go
+// Once per realm. Issuer and audience come from trusted configuration.
+client, err := authika.New("https://login.example.com/realms/demo", "web")
+if err != nil { return err }
+signIn, err := client.SignIn(authika.SignInOptions{RedirectURI: "https://app.example.com/callback"})
+if err != nil { return err }
+
+// Login route: remember the handle for this browser and redirect to the address.
+address, handle, err := signIn.Start(ctx)
+
+// Callback route: pass the handle and the raw query of the request.
+session, err := signIn.Finish(ctx, handle, request.URL.RawQuery)
+if err != nil { return err }
+fmt.Println(session.Identity().Issuer, session.Identity().Subject)
+
+accessToken, err := session.Refresh(ctx)
+err = session.SignOut(ctx)
+```
+
+- Keep the handle in an `HttpOnly`, `Secure`, `SameSite=Lax` cookie or in the server-side
+  session. It ties the callback to the browser that started it.
+- `Finish` uses up the sign-in, even when it fails. Start again after any error.
+- A failed refresh ends the session, because the issuer may already have used up
+  the token. Simultaneous calls share one request.
+- Save the session on the server after every refresh and protect it like a
+  password. Only one process may refresh it at a time.
+- Sign-out ends local access at once. `ErrUnavailable` then means that the issuer
+  did not confirm it.
+- `Store` takes a shared store with an atomic `Take` when several processes run.
+  The default `MemoryStore` keeps up to 10000 pending sign-ins for ten minutes.
+- `ClientSecret` authenticates an application that has a secret. `Scope` starts
+  with `openid`, the default.
+
+## Check tokens yourself
+
+Use this when other code handles the redirect and the code exchange.
 
 Create the callback **once** when starting login. Store it privately with a
 high-entropy nonce and the initiating browser's authorization state. Check state
@@ -113,8 +150,7 @@ and regenerate it instead of editing that file.
 ## Verification and limits
 
 Run `go test -race ./...` and `go vet ./...`. The Authika repository runs
-`cmd/live`, `cmd/live-admin` and `cmd/cases` against running issuers with
+`cmd/live`, `cmd/live-admin`, `cmd/cases` and `cmd/flow` against running issuers with
 synthetic input on stdin.
 
-Code exchange, durable transactions and human security review remain
-prerequisites for broader use.
+A human security review remains a prerequisite for broader use.
