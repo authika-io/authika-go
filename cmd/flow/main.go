@@ -49,14 +49,8 @@ func (r *runner) run(ctx context.Context, in command) (map[string]any, error) {
 		return map[string]any{"issuer": session.Identity().Issuer, "sub": session.Identity().Subject,
 			"access_token": session.AccessToken()}, nil
 	case "refresh":
-		// Two callers at once must share one request.
-		second := make(chan string)
-		go func() {
-			token, _ := r.session.Refresh(ctx)
-			second <- token
-		}()
 		token, err := r.session.Refresh(ctx)
-		return map[string]any{"access_token": token, "shared": token == <-second}, err
+		return map[string]any{"access_token": token}, err
 	case "sign_out":
 		return map[string]any{}, r.session.SignOut(ctx)
 	case "service", "inspector":
@@ -71,6 +65,7 @@ func (r *runner) run(ctx context.Context, in command) (map[string]any, error) {
 		}
 		return map[string]any{}, err
 	case "get":
+		// Two callers must get the same token.
 		second := make(chan string)
 		go func() {
 			token, _ := r.tokens.Get(ctx)

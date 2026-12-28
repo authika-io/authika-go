@@ -10,10 +10,10 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/authika-io/authika-go"
+	"github.com/authika-io/authika-go/internal/expiring"
 )
 
 const maxSessions = 100000
@@ -38,54 +38,24 @@ type SessionStore interface {
 // MemoryStore keeps the sessions of one process. The zero value is ready for
 // use. It holds 100000 sessions and drops the oldest beyond that.
 type MemoryStore struct {
-	mu      sync.Mutex
-	entries map[string]entry
-	order   []string
-}
-
-type entry struct {
-	session authika.SavedSession
-	until   time.Time
+	sessions expiring.Map[authika.SavedSession]
 }
 
 // Put implements SessionStore.
 func (m *MemoryStore) Put(_ context.Context, id string, session authika.SavedSession, lifetime time.Duration) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now()
-	if m.entries == nil {
-		m.entries = map[string]entry{}
-	}
-	// Entries expire in insertion order because every one has the same lifetime.
-	for len(m.order) > 0 {
-		oldest, present := m.entries[m.order[0]]
-		if present && oldest.until.After(now) && len(m.order) < maxSessions {
-			break
-		}
-		delete(m.entries, m.order[0])
-		m.order = m.order[1:]
-	}
-	m.entries[id] = entry{session, now.Add(lifetime)}
-	m.order = append(m.order, id)
+	m.sessions.Put(id, session, lifetime, maxSessions)
 	return nil
 }
 
 // Get implements SessionStore.
 func (m *MemoryStore) Get(_ context.Context, id string) (authika.SavedSession, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	found, ok := m.entries[id]
-	if !ok || !found.until.After(time.Now()) {
-		return authika.SavedSession{}, false, nil
-	}
-	return found.session, true, nil
+	session, ok := m.sessions.Get(id)
+	return session, ok, nil
 }
 
 // Delete implements SessionStore.
 func (m *MemoryStore) Delete(_ context.Context, id string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.entries, id)
+	m.sessions.Take(id)
 	return nil
 }
 

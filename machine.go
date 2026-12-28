@@ -40,7 +40,8 @@ func (s sender) post(ctx context.Context, address string, form url.Values) (map[
 	request.GetBody = nil
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if s.secret != "" {
-		request.SetBasicAuth(s.client.audience, s.secret)
+		// Both parts are form-encoded before they are joined (RFC 6749 section 2.3.1).
+		request.SetBasicAuth(url.QueryEscape(s.client.audience), s.secret)
 	}
 	return s.client.send(ctx, request, http.StatusBadRequest, http.StatusUnauthorized)
 }

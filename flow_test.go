@@ -302,3 +302,15 @@ func TestTokenAnswersAndOptions(t *testing.T) {
 		t.Fatal("expired entry")
 	}
 }
+
+func TestCancelledRefreshKeepsTheSession(t *testing.T) {
+	session := newFlow(t, SignInOptions{}).session()
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 20; i++ {
+		_, err := session.Refresh(cancelled)
+		expect(t, err, context.Canceled)
+	}
+	_, err := session.Refresh(context.Background())
+	expect(t, err, nil)
+}

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/authika-io/authika-go/internal/expiring"
 )
 
 const (
@@ -33,49 +35,18 @@ type TransactionStore interface {
 
 // MemoryStore keeps up to 10000 pending sign-ins of one process. The zero
 // value is ready for use.
-type MemoryStore struct {
-	mu      sync.Mutex
-	entries map[string]storedPending
-	order   []string
-}
-
-type storedPending struct {
-	value Pending
-	until time.Time
-}
+type MemoryStore struct{ pending expiring.Map[Pending] }
 
 // Put implements TransactionStore.
 func (m *MemoryStore) Put(_ context.Context, key string, value Pending, lifetime time.Duration) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now()
-	if m.entries == nil {
-		m.entries = map[string]storedPending{}
-	}
-	// Entries expire in insertion order because every one has the same lifetime.
-	for len(m.order) > 0 {
-		entry, present := m.entries[m.order[0]]
-		if present && entry.until.After(now) && len(m.order) < maxPending {
-			break
-		}
-		delete(m.entries, m.order[0])
-		m.order = m.order[1:]
-	}
-	m.entries[key] = storedPending{value, now.Add(lifetime)}
-	m.order = append(m.order, key)
+	m.pending.Put(key, value, lifetime, maxPending)
 	return nil
 }
 
 // Take implements TransactionStore.
 func (m *MemoryStore) Take(_ context.Context, key string) (Pending, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	entry, ok := m.entries[key]
-	delete(m.entries, key)
-	if !ok || !entry.until.After(time.Now()) {
-		return Pending{}, false, nil
-	}
-	return entry.value, true, nil
+	value, ok := m.pending.Take(key)
+	return value, ok, nil
 }
 
 // SignInOptions describes one application.
@@ -301,6 +272,10 @@ func (s *Session) Refresh(ctx context.Context) (string, error) {
 	case <-s.turn:
 	}
 	defer func() { s.turn <- struct{}{} }()
+	// Nothing was sent yet, so the session stays usable.
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	saved, count, open := s.read()
 	if !open {
 		return "", ErrDenied

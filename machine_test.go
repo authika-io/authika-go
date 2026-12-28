@@ -2,6 +2,7 @@ package authika
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -235,5 +236,15 @@ func TestUnclearInspectionsAreOutages(t *testing.T) {
 	expect(t, err, ErrUnavailable)
 	if m.calls != nil {
 		t.Fatal("sent to a foreign endpoint")
+	}
+}
+
+func TestClientIDsAreFormEncodedInTheHeader(t *testing.T) {
+	m := newMachine(t)
+	tokens, err := m.client("a+b:c d").ServiceTokens(machineSecret, "demo.read")
+	expect(t, err, nil)
+	gets(t, tokens, "token1", nil)
+	if m.auth != "Basic "+base64.StdEncoding.EncodeToString([]byte("a%2Bb%3Ac+d:"+machineSecret)) {
+		t.Fatal(m.auth)
 	}
 }
