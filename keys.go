@@ -61,7 +61,7 @@ func (t *throttle) run(ctx context.Context, now time.Time, work func(context.Con
 	}
 }
 
-type endpoints struct{ keys, userinfo, authorization, token, revocation, endSession string }
+type endpoints struct{ keys, userinfo, authorization, token, revocation, endSession, introspection string }
 
 // discovery holds the endpoints of a configured issuer. They are read once and
 // only accepted below the issuer.
@@ -109,6 +109,7 @@ func (c *Client) endpoints(ctx context.Context) (endpoints, error) {
 		found.token, _ = c.below(data["token_endpoint"])
 		found.revocation, _ = c.below(data["revocation_endpoint"])
 		found.endSession, _ = c.below(data["end_session_endpoint"])
+		found.introspection, _ = c.below(data["introspection_endpoint"])
 		d.known = &found
 		return nil
 	})

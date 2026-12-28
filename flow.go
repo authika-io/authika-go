@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -121,6 +120,8 @@ func (c *Client) SignIn(options SignInOptions) (*SignIn, error) {
 	return &SignIn{c, options}, nil
 }
 
+func (s *SignIn) sender() sender { return sender{s.client, s.options.ClientSecret} }
+
 func random() (string, error) {
 	var data [32]byte
 	_, err := rand.Read(data[:])
@@ -202,33 +203,12 @@ func (s *SignIn) Finish(ctx context.Context, handle, query string) (*Session, er
 	return s.session(identity, id, access, refresh), nil
 }
 
-// post sends a form once. A lost answer may have consumed the code or token.
-func (s *SignIn) post(ctx context.Context, address string, form url.Values) (map[string]any, error) {
-	if address == "" {
-		return nil, ErrUnavailable
-	}
-	if s.options.ClientSecret == "" {
-		form.Set("client_id", s.client.audience)
-	}
-	request, err := http.NewRequest(http.MethodPost, address, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	// Without this the transport may repeat a request on a reused connection.
-	request.GetBody = nil
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if s.options.ClientSecret != "" {
-		request.SetBasicAuth(s.client.audience, s.options.ClientSecret)
-	}
-	return s.client.send(ctx, request, http.StatusBadRequest, http.StatusUnauthorized)
-}
-
 func (s *SignIn) tokens(ctx context.Context, form url.Values) (answer map[string]any, access, refresh string, err error) {
 	found, err := s.client.endpoints(ctx)
 	if err != nil {
 		return nil, "", "", err
 	}
-	if answer, err = s.post(ctx, found.token, form); err != nil {
+	if answer, err = s.sender().post(ctx, found.token, form); err != nil {
 		return nil, "", "", err
 	}
 	kind, _ := answer["token_type"].(string)
@@ -359,7 +339,7 @@ func (s *Session) SignOut(ctx context.Context) error {
 	saved, _, _ := s.read()
 	found, err := s.signIn.client.endpoints(ctx)
 	if err == nil {
-		_, err = s.signIn.post(ctx, found.revocation, url.Values{"token": {saved.RefreshToken}})
+		_, err = s.signIn.sender().post(ctx, found.revocation, url.Values{"token": {saved.RefreshToken}})
 	}
 	return err
 }

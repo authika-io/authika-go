@@ -1,5 +1,5 @@
-// Command flow runs one sign-in at a time for the shared flow test. It reads
-// one JSON command and prints one answer per line.
+// Command flow runs sign-ins and machine clients for the shared live tests. It
+// reads one JSON command and prints one answer per line.
 package main
 
 import (
@@ -14,7 +14,7 @@ import (
 )
 
 type command struct {
-	Command, Issuer, Audience, Handle, Query string
+	Command, Issuer, Audience, Handle, Query, Token, Header, Scope string
 
 	RedirectURI  string `json:"redirect_uri"`
 	ClientSecret string `json:"client_secret"`
@@ -23,6 +23,9 @@ type command struct {
 type runner struct {
 	signIn  *authika.SignIn
 	session *authika.Session
+
+	tokens    *authika.ServiceTokens
+	inspector *authika.Inspector
 }
 
 func (r *runner) run(ctx context.Context, in command) (map[string]any, error) {
@@ -56,8 +59,39 @@ func (r *runner) run(ctx context.Context, in command) (map[string]any, error) {
 		return map[string]any{"access_token": token, "shared": token == <-second}, err
 	case "sign_out":
 		return map[string]any{}, r.session.SignOut(ctx)
+	case "service", "inspector":
+		client, err := authika.New(in.Issuer, in.Audience)
+		if err != nil {
+			return nil, err
+		}
+		if in.Command == "service" {
+			r.tokens, err = client.ServiceTokens(in.ClientSecret, in.Scope)
+		} else {
+			r.inspector, err = client.Inspector(in.ClientSecret)
+		}
+		return map[string]any{}, err
+	case "get":
+		second := make(chan string)
+		go func() {
+			token, _ := r.tokens.Get(ctx)
+			second <- token
+		}()
+		token, err := r.tokens.Get(ctx)
+		return map[string]any{"access_token": token, "shared": token == <-second}, err
+	case "inspect":
+		return report(r.inspector.Inspect(ctx, in.Token))
+	case "authorize":
+		return report(r.inspector.Authorize(ctx, in.Header, in.Scope))
 	}
 	return nil, errors.New("unknown command")
+}
+
+func report(found authika.Inspection, err error) (map[string]any, error) {
+	var client any
+	if found.Active {
+		client = found.ClientID
+	}
+	return map[string]any{"active": found.Active, "client_id": client, "scopes": append([]string{}, found.Scopes...)}, err
 }
 
 func main() {
