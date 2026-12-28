@@ -81,7 +81,8 @@ func NewDemo(issuer, audience string, options ...Option) (*Client, error) {
 		if issuer == "http://127.0.0.1:8081/"+realm && audience == realm+"-web" {
 			c, err := New(issuer, audience, options...)
 			if err == nil {
-				c.discovery.known = &endpoints{issuer + "/keys", issuer + "/userinfo"}
+				c.discovery.known = &endpoints{keys: issuer + "/keys", userinfo: issuer + "/userinfo",
+					authorization: issuer + "/authorize", token: issuer + "/token", revocation: issuer + "/revoke"}
 			}
 			return c, err
 		}
@@ -207,7 +208,18 @@ func (c *Client) UserInfo(ctx context.Context, access string) (Identity, error) 
 
 // get returns the JSON object of a 200 answer, or nil when it is too large or
 // something else. The caller's own cancellation is reported as such.
-func (c *Client) get(parent context.Context, url, access string) (map[string]any, error) {
+func (c *Client) get(ctx context.Context, url, access string) (map[string]any, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	if access != "" {
+		req.Header.Set("Authorization", "Bearer "+access)
+	}
+	return c.send(ctx, req, http.StatusUnauthorized, http.StatusForbidden)
+}
+
+func (c *Client) send(parent context.Context, req *http.Request, refusals ...int) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(parent, c.timeout)
 	defer cancel()
 	failed := func() (map[string]any, error) {
@@ -216,23 +228,17 @@ func (c *Client) get(parent context.Context, url, access string) (map[string]any
 		}
 		return nil, ErrUnavailable
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	if access != "" {
-		req.Header.Set("Authorization", "Bearer "+access)
-	}
-	resp, err := c.http.Do(req)
+	resp, err := c.http.Do(req.WithContext(ctx))
 	if err != nil {
 		return failed()
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, ErrDenied
-	default:
+	for _, status := range refusals {
+		if resp.StatusCode == status {
+			return nil, ErrDenied
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, ErrUnavailable
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
