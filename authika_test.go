@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -89,6 +90,7 @@ func TestReject(t *testing.T) {
 		{sign("west-web", "one", exp), "expected"},
 		{sign("east-web", "unknown", exp), "expected"},
 		{sign("east-web", "one", exp-120), "expected"},
+		{sign("east-web", "one", exp+61), "expected"},
 	} {
 		login, _ := c.Callback(tc.nonce)
 		if _, err := login(context.Background(), tc.token, access); err != ErrDenied {
@@ -128,12 +130,64 @@ func TestTransport(t *testing.T) {
 	if _, err := c.UserInfo(context.Background(), access); err != ErrUnavailable {
 		t.Fatal("leaked upstream error")
 	}
-	for _, code := range []int{200, 302, 401} {
+	for code, want := range map[int]error{200: ErrDenied, 302: ErrUnavailable, 401: ErrDenied, 403: ErrDenied, 404: ErrUnavailable, 429: ErrUnavailable} {
 		c.http.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(`{"sub":"west-alice"}`))}, nil
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(`{"name":"x"}`))}, nil
 		})
-		if _, err := c.UserInfo(context.Background(), access); err != ErrDenied {
-			t.Fatal("unexpected success")
+		if _, err := c.UserInfo(context.Background(), access); err != want {
+			t.Fatal(code, err)
 		}
+	}
+}
+
+func TestSlowAnswerIsCutOff(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < 100 && r.Context().Err() == nil; i++ {
+			_, _ = io.WriteString(w, " ")
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	c, err := New(server.URL, "web", WithTimeout(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := c.UserInfo(context.Background(), access); err != ErrUnavailable || time.Since(start) > time.Second {
+		t.Fatal(err, time.Since(start))
+	}
+}
+
+func TestConfiguration(t *testing.T) {
+	for _, valid := range []string{"https://login.example.test", "https://login.example.test:8443/realms/demo",
+		"http://127.0.0.1:8080/realms/demo", "http://[::1]:8080"} {
+		if _, err := New(valid, "web"); err != nil {
+			t.Fatal(valid)
+		}
+	}
+	for _, invalid := range []string{"", "http://login.example.test", "http://localhost:80", "http://127.0.0.1.example.test",
+		"https://login.example.test/", "https://u@login.example.test", "https://login.example.test/a?b",
+		"https://login.example.test/../a", "https://login.example.test\n"} {
+		if _, err := New(invalid, "web"); err != ErrDenied {
+			t.Fatal(invalid)
+		}
+	}
+	if _, err := New("https://login.example.test", ""); err != ErrDenied {
+		t.Fatal("empty audience")
+	}
+	for _, option := range []Option{nil, WithTimeout(0), WithTimeout(11 * time.Second), WithRetryDelay(0),
+		WithKeys(nil), WithKeys([]byte(`{"keys":[]}`))} {
+		if _, err := NewDemo(issuer, "east-web", option); err != ErrDenied {
+			t.Fatal("accepted option")
+		}
+	}
+	for _, option := range []Option{WithTimeout(-1), WithRetryDelay(2 * time.Second), WithRetryDelay(-1), WithKeys(nil)} {
+		_, err := NewAdmin("east", credential, option)
+		denied(t, err, "invalid")
+	}
+	a, err := NewAdmin("east", credential, WithTimeout(time.Second), WithRetryDelay(0))
+	if err != nil || a.timeout != time.Second || a.backoff != 0 {
+		t.Fatal("options ignored")
 	}
 }

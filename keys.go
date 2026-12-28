@@ -3,7 +3,10 @@ package authika
 import (
 	"context"
 	"crypto/rsa"
+	"errors"
 	"math/big"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -11,110 +14,209 @@ import (
 const (
 	keyLifetime = 60 * time.Second
 	keyCooldown = 5 * time.Second
+	maxKeys     = 3
 )
 
-// keyCache shares one realm's public keys between logins. Lookups start at
-// most once per cooldown, including for unknown key IDs.
-type keyCache struct {
-	now func() time.Time
+var errCooling = errors.New("authika: lookup is cooling down")
 
+// throttle shares one attempt between concurrent callers and starts at most
+// one per cooldown.
+type throttle struct {
 	mu      sync.Mutex
-	keys    map[string]*rsa.PublicKey
-	until   time.Time
 	retry   time.Time
-	pending *lookup
+	pending *attempt
 }
 
-type lookup struct {
+type attempt struct {
 	done chan struct{}
 	err  error
 }
 
-type jwk struct{ Kty, Alg, Kid, N, E, Use string }
-
-func (c *Client) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	cache := &c.keys
-	cache.mu.Lock()
-	now := cache.now()
-	fresh := now.Before(cache.until)
-	if key := cache.keys[kid]; fresh && key != nil {
-		cache.mu.Unlock()
-		return key, nil
-	}
-	if cache.pending == nil {
-		if now.Before(cache.retry) {
-			cache.mu.Unlock()
-			if fresh {
-				return nil, ErrDenied
-			}
-			return nil, ErrUnavailable
+func (t *throttle) run(ctx context.Context, now time.Time, work func(context.Context) error) error {
+	t.mu.Lock()
+	if t.pending == nil {
+		if now.Before(t.retry) {
+			t.mu.Unlock()
+			return errCooling
 		}
-		cache.retry = now.Add(keyCooldown)
-		cache.pending = &lookup{done: make(chan struct{})}
+		t.retry = now.Add(keyCooldown)
+		current := &attempt{done: make(chan struct{})}
+		t.pending = current
 		// Detach the shared request so that one cancelled caller cannot fail the rest.
-		go c.refresh(cache.pending, now)
+		go func() {
+			err := work(context.Background())
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			current.err, t.pending = err, nil
+			close(current.done)
+		}()
 	}
-	pending := cache.pending
-	cache.mu.Unlock()
-
+	pending := t.pending
+	t.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	case <-pending.done:
+		return pending.err
 	}
-	if pending.err != nil {
-		return nil, pending.err
-	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if key := cache.keys[kid]; key != nil {
-		return key, nil
-	}
-	return nil, ErrDenied
 }
 
-func (c *Client) refresh(pending *lookup, started time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var set struct{ Keys []jwk }
-	err := c.get(ctx, "/keys", "", &set)
-	if err == context.DeadlineExceeded {
+type endpoints struct{ keys, userinfo string }
+
+// discovery holds the endpoints of a configured issuer. They are read once and
+// only accepted below the issuer.
+type discovery struct {
+	throttle throttle
+	mu       sync.Mutex
+	known    *endpoints
+}
+
+var pathBelow = regexp.MustCompile(`^(/[A-Za-z0-9_-]+)+$`)
+
+func (c *Client) below(value any) (string, bool) {
+	url, ok := value.(string)
+	return url, ok && strings.HasPrefix(url, c.issuer) && pathBelow.MatchString(url[len(c.issuer):])
+}
+
+func (c *Client) endpoints(ctx context.Context) (endpoints, error) {
+	d := &c.discovery
+	read := func() *endpoints {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.known
+	}
+	if known := read(); known != nil {
+		return *known, nil
+	}
+	err := d.throttle.run(ctx, c.now(), func(ctx context.Context) error {
+		data, err := c.get(ctx, c.issuer+"/.well-known/openid-configuration", "")
+		if err != nil {
+			return ErrUnavailable
+		}
+		keys, keysOK := c.below(data["jwks_uri"])
+		userinfo, userinfoOK := c.below(data["userinfo_endpoint"])
+		if data["issuer"] != c.issuer || !keysOK || !userinfoOK {
+			return ErrUnavailable
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.known = &endpoints{keys, userinfo}
+		return nil
+	})
+	if known := read(); known != nil {
+		return *known, nil
+	}
+	if err == errCooling {
 		err = ErrUnavailable
 	}
-
-	cache := &c.keys
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	// An outage leaves unexpired keys usable. Any answer replaces them, so an
-	// empty or invalid set takes effect at once.
-	if err != ErrUnavailable {
-		cache.keys, cache.until = nil, started.Add(keyLifetime)
-		if err == nil {
-			cache.keys, err = importKeys(set.Keys)
-		}
-	}
-	pending.err = err
-	cache.pending = nil
-	close(pending.done)
+	return endpoints{}, err
 }
 
-// importKeys accepts one key, or two while a rotation overlaps, and rejects
-// the whole set if any member is unexpected.
-func importKeys(set []jwk) (map[string]*rsa.PublicKey, error) {
-	if len(set) == 0 || len(set) > 2 {
+// keyCache shares one realm's public keys between logins. Lookups start at
+// most once per cooldown, including for unknown key IDs.
+type keyCache struct {
+	throttle throttle
+	mu       sync.Mutex
+	keys     map[string]*rsa.PublicKey
+	until    time.Time
+}
+
+func (k *keyCache) find(kid string, now time.Time) (key *rsa.PublicKey, fresh bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !now.Before(k.until) {
+		return nil, false
+	}
+	return k.keys[kid], true
+}
+
+func (c *Client) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if c.pinned != nil {
+		if key := c.pinned[kid]; key != nil {
+			return key, nil
+		}
 		return nil, ErrDenied
 	}
-	keys := make(map[string]*rsa.PublicKey, len(set))
-	for _, k := range set {
-		if k.Kid == "" || keys[k.Kid] != nil || k.Kty != "RSA" || k.Alg != "RS256" || k.E != "AQAB" ||
-			(k.Use != "" && k.Use != "sig") {
-			return nil, ErrDenied
-		}
-		b, ok := decode(k.N)
-		if !ok || len(b) != 256 || b[0] < 128 || b[255]%2 == 0 {
-			return nil, ErrDenied
-		}
-		keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(b), E: 65537}
+	now := c.now()
+	if key, _ := c.keys.find(kid, now); key != nil {
+		return key, nil
 	}
-	return keys, nil
+	err := c.keys.throttle.run(ctx, now, func(ctx context.Context) error {
+		endpoints, err := c.endpoints(ctx)
+		if err != nil {
+			return ErrUnavailable
+		}
+		// An outage leaves unexpired keys usable. Any 200 answer replaces them,
+		// so an empty or unreadable set takes effect at once.
+		data, err := c.get(ctx, endpoints.keys, "")
+		if err != nil {
+			return ErrUnavailable
+		}
+		c.keys.mu.Lock()
+		defer c.keys.mu.Unlock()
+		c.keys.keys, c.keys.until = importKeys(data), now.Add(keyLifetime)
+		return nil
+	})
+	if err != nil && err != errCooling {
+		return nil, err
+	}
+	key, fresh := c.keys.find(kid, now)
+	if key != nil {
+		return key, nil
+	}
+	if fresh {
+		return nil, ErrDenied
+	}
+	return nil, ErrUnavailable
+}
+
+func isText(value any) (string, bool) {
+	text, ok := value.(string)
+	return text, ok && len(text) > 0 && len(text) <= 256
+}
+
+// importKeys accepts up to three keys, as published during a rotation. It
+// returns nil for the whole set if any member is unexpected.
+func importKeys(data map[string]any) map[string]*rsa.PublicKey {
+	set, ok := data["keys"].([]any)
+	if !ok || len(set) > maxKeys {
+		return nil
+	}
+	keys := make(map[string]*rsa.PublicKey, len(set))
+	for _, member := range set {
+		k, _ := member.(map[string]any)
+		kid, ok := isText(k["kid"])
+		if !ok || keys[kid] != nil || k["kty"] != "RSA" || k["e"] != "AQAB" {
+			return nil
+		}
+		if alg, given := k["alg"]; given && alg != "RS256" {
+			return nil
+		}
+		if use, given := k["use"]; given && use != "sig" {
+			return nil
+		}
+		if operations, given := k["key_ops"]; given {
+			list, _ := operations.([]any)
+			verifies := false
+			for _, operation := range list {
+				verifies = verifies || operation == "verify"
+			}
+			if !verifies {
+				return nil
+			}
+		}
+		for _, private := range []string{"d", "p", "q", "dp", "dq", "qi", "oth"} {
+			if _, given := k[private]; given {
+				return nil
+			}
+		}
+		text, _ := k["n"].(string)
+		raw, ok := decode(text)
+		n := new(big.Int).SetBytes(raw)
+		if !ok || n.BitLen() < 2048 || n.BitLen() > 4096 || n.Bit(0) == 0 {
+			return nil
+		}
+		keys[kid] = &rsa.PublicKey{N: n, E: 65537}
+	}
+	return keys
 }

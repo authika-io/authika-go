@@ -15,7 +15,6 @@ import (
 
 const (
 	adminAttempts = 3
-	adminTimeout  = 5 * time.Second
 	adminMaxBody  = 65536
 )
 
@@ -58,16 +57,17 @@ type Page struct {
 type Admin struct {
 	realm, credential string
 	http              *http.Client
-	backoff           time.Duration
+	timeout, backoff  time.Duration
 }
 
 // NewAdmin accepts a realm credential. Least privilege excludes the platform operator.
-func NewAdmin(realm, credential string) (*Admin, error) {
-	if !slugPattern.MatchString(realm) || !credentialPattern.MatchString(credential) ||
+func NewAdmin(realm, credential string, options ...Option) (*Admin, error) {
+	s, ok := apply(options)
+	if !ok || s.pinned || !slugPattern.MatchString(realm) || !credentialPattern.MatchString(credential) ||
 		!strings.HasPrefix(credential, realm+"-") {
 		return nil, adminFailure("invalid")
 	}
-	return &Admin{realm, credential, loopbackHTTP(), 100 * time.Millisecond}, nil
+	return &Admin{realm, credential, directHTTP(), s.timeout, s.retryDelay}, nil
 }
 
 // String hides the credential.
@@ -242,7 +242,7 @@ func (r Records) call(ctx context.Context, operation string, form url.Values) ([
 }
 
 func (a *Admin) send(parent context.Context, form string) (body []byte, retry bool, err error) {
-	ctx, cancel := context.WithTimeout(parent, adminTimeout)
+	ctx, cancel := context.WithTimeout(parent, a.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, adminEndpoint, strings.NewReader(form))
 	if err != nil {

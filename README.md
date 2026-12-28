@@ -1,6 +1,8 @@
 # Authika Go backend SDK
 
-This pre-release module supports the [synthetic Authika issuer](https://github.com/authika-io/authika/blob/main/docs/oidc-demo.md) on an isolated developer machine. Use Go 1.21 or newer. Anyone with local access can obtain a demo identity. Never use these identities for real access control.
+Use Go 1.21 or newer. The module needs only golang-jwt/jwt v5.4.0. It is a
+pre-release without a human security review, so do not use it for real
+identities yet.
 
 ## Local installation
 
@@ -11,16 +13,18 @@ go mod edit -replace github.com/authika-io/authika-go=../authika-go
 go get github.com/authika-io/authika-go
 ```
 
-The module pins golang-jwt/jwt v5.4.0. The client application needs no Authika server source files.
+## Check a sign-in
 
-## Authorization callback
-
-Create the callback **once** when starting login. Store it privately with a high-entropy nonce and the initiating browser's authorization state. Check state and issuer and exchange the authorization code using PKCE before passing the ID and access tokens from that response to the saved callback.
+Create the callback **once** when starting login. Store it privately with a
+high-entropy nonce and the initiating browser's authorization state. Check state
+and issuer and exchange the authorization code using PKCE before passing the ID
+and access tokens from that response to the saved callback.
 
 ```go
 import "github.com/authika-io/authika-go"
 
-client, err := authika.NewDemo("http://127.0.0.1:8081/east", "east-web")
+// Once per realm. Issuer and audience come from trusted configuration.
+client, err := authika.New("https://login.example.com/realms/demo", "web")
 if err != nil { return err }
 complete, err := client.Callback(expectedNonce)
 if err != nil { return err }
@@ -31,11 +35,42 @@ if err != nil { return err }
 // Use both identity.Issuer and identity.Subject for the account key.
 ```
 
-Only east/east-web and west/west-web are supported. Each attempt verifies RS256, key ID, issuer, audience, synthetic subject, nonce, issuance and expiry, then corroborates the subject through UserInfo. No redirects or proxy environment settings are used. The maximum transaction duration is five seconds. A shorter caller deadline takes precedence.
+The call checks the ID token first. Only then does it send the access token to
+the issuer and require the same person. `client.UserInfo(ctx, accessToken)`
+checks again later that the session is alive.
 
-Share one client per realm. Keys are cached for 60 seconds. Lookups start at most every five seconds, also for unknown key IDs, and concurrent callers share one. Both keys of a rotation are accepted. An outage leaves unexpired keys usable, and an empty or malformed key set clears the cache at once, so sign-in fails closed. A revoked key can stay trusted for up to 60 seconds when nothing triggers a lookup. Cancelling one caller does not affect others waiting for the same lookup.
+- `ErrDenied` means that the sign-in is invalid, `ErrUnavailable` that the
+  issuer gave no usable answer. Your own cancellation returns `context.Canceled`
+  or `context.DeadlineExceeded`. Start a new authorization after any error.
+- Creating the callback again with an old nonce defeats its in-memory replay
+  guard. Several replicas need a shared store that consumes each transaction
+  atomically.
+- Never log tokens or transaction state.
 
-Use `client.UserInfo(ctx, accessToken)` to check a session again. Stop on any error. Errors are sanitized and may be compared with `authika.ErrDenied`, `authika.ErrUnavailable`, `context.Canceled` and `context.DeadlineExceeded`. Never log tokens or transaction state. Retry a failed login with a new transaction. Recreating the callback with an old nonce defeats its in-memory replay guard.
+| Option | Meaning |
+| --- | --- |
+| `WithTimeout(limit)` | Limit for each request, five seconds by default and at most ten |
+| `WithKeys(jwks)` | One to three trusted keys, which replace the lookup at the issuer |
+
+The issuer needs HTTPS. HTTP works only on `127.0.0.1` and `[::1]`. Its
+endpoints come from the discovery document. They are read once and must lie
+below the issuer. Requests use no redirects, proxies or retries.
+
+ID tokens need RS256, the exact issuer, a sole audience, the nonce, a subject and
+a lifetime of at most 300 seconds. Issue times up to 60 seconds ahead are
+accepted, because clocks differ. The shared rules are in the
+[SDK contract](https://github.com/authika-io/authika/blob/main/docs/sdk-contract.md).
+
+Keys are cached for 60 seconds. Lookups start at most every five seconds, also
+for unknown key IDs, and concurrent callers share one. All keys of a rotation
+are accepted. An outage leaves unexpired keys usable, and an empty or malformed
+key set clears the cache at once, so sign-in fails closed. A revoked key can stay
+trusted for up to 60 seconds when nothing triggers a lookup. Cancelling one
+caller does not affect others waiting for the same lookup.
+
+`NewDemo` accepts only the two
+[synthetic issuers](https://github.com/authika-io/authika/blob/main/docs/oidc-demo.md)
+on port 8081 with their web clients.
 
 ## Admin client
 
@@ -68,12 +103,18 @@ err = users.Each(ctx, 100, func(user authika.Entry) error {
   `unavailable` or `invalid_response`.
   Cancellation and deadlines return the context's own error.
 
+- `WithTimeout` and `WithRetryDelay` change the limits of five seconds per
+  request and 100 ms before the second attempt.
+
 Endpoint, limits and error codes come from the generated contract file. Change
 the [specification](https://github.com/authika-io/authika/tree/main/api)
 and regenerate it instead of editing that file.
 
 ## Verification and limits
 
-Run `go test ./...` and `go vet ./...`. The tests cover cancellation, timeouts, concurrent replay, malformed tokens, expired tokens, incorrect nonce, audience and key, transport failures and realm isolation. The integration runner `go run ./cmd/live` expects one JSON transaction from the synthetic SDK harness on stdin and returns a nonzero status on failure.
+Run `go test -race ./...` and `go vet ./...`. The Authika repository runs
+`cmd/live`, `cmd/live-admin` and `cmd/cases` against running issuers with
+synthetic input on stdin.
 
-Issue [#152](https://github.com/authika-io/authika/issues/152) tracks durable transaction handling and human security review. `go run ./cmd/live-admin` exercises a running administration example.
+Code exchange, durable transactions and human security review remain
+prerequisites for broader use.
