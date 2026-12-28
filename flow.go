@@ -122,6 +122,9 @@ func (c *Client) SignIn(options SignInOptions) (*SignIn, error) {
 
 func (s *SignIn) sender() sender { return sender{s.client, s.options.ClientSecret} }
 
+// RedirectURI returns the configured address of the callback.
+func (s *SignIn) RedirectURI() string { return s.options.RedirectURI }
+
 func random() (string, error) {
 	var data [32]byte
 	_, err := rand.Read(data[:])

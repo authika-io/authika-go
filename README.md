@@ -48,6 +48,39 @@ err = session.SignOut(ctx)
 - `ClientSecret` authenticates an application that has a secret. `Scope` starts
   with `openid`, the default.
 
+## Standard web servers
+
+The package `authika-go/web` handles the routes of a `net/http` server. Routers with
+standard handlers, such as chi, work too.
+
+```go
+app, err := web.New(signIn, web.Options{})
+if err != nil { return err }
+mux.HandleFunc("/login", app.Login)
+mux.HandleFunc("/callback", app.Callback)
+mux.HandleFunc("/logout", app.Logout)
+mux.Handle("/", app.Require(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	person, _ := web.Identity(r.Context())
+	fmt.Fprintln(w, person.Subject)
+})))
+```
+
+- The first three routes start a sign-in, finish it and end the session. The callback
+  belongs at the path of the redirect URI. Sign-out accepts only POST.
+- `Require` sends browsers without a session to `/login` and answers everyone
+  else with 401. A refused sign-in is 403, an unavailable issuer 503.
+- The browser gets a new random ID for every session. The cookies are `HttpOnly` and
+  `SameSite=Lax`, and with an HTTPS redirect URI also `Secure` and bound to the host.
+- Sessions with their tokens stay on the server for one hour at most (`Lifetime`).
+  A sign-out elsewhere takes effect here only after that. `client.UserInfo` checks at once.
+- Several processes need a shared `Sessions` store and a shared `TransactionStore`.
+- Sites below the same domain can still send a sign-out for a visitor, because
+  `SameSite` does not separate them.
+- `app.Session(r)` returns the whole session, for example for its access token. Do
+  not refresh it there, because other requests can use the same one.
+
+A complete server is in `examples/web`.
+
 ## Check tokens yourself
 
 Use this when other code handles the redirect and the code exchange.
