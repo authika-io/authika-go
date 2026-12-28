@@ -109,6 +109,38 @@ caller does not affect others waiting for the same lookup.
 [synthetic issuers](https://github.com/authika-io/authika/blob/main/docs/oidc-demo.md)
 on port 8081 with their web clients.
 
+## Machine clients
+
+A service without a person gets its own access tokens, and an API checks the
+tokens of its callers. In both cases the audience is the client ID of your own
+service. So far only the
+[synthetic issuer](https://github.com/authika-io/authika/blob/main/docs/oidc-demo.md)
+offers this, not the sign-in service.
+
+```go
+service, err := authika.New(issuer, "east-service")
+if err != nil { return err }
+tokens, err := service.ServiceTokens(clientSecret, "demo.read")
+if err != nil { return err }
+accessToken, err := tokens.Get(ctx)
+
+api, err := authika.New(issuer, "east-inspector")
+if err != nil { return err }
+inspector, err := api.Inspector(apiSecret)
+if err != nil { return err }
+caller, err := inspector.Authorize(ctx, request.Header.Get("Authorization"), "demo.read")
+```
+
+- `Get` keeps the token until 30 seconds before it expires, or half of a
+  shorter life. Simultaneous calls share one request. An outage leaves an unexpired token usable, and a
+  failed request is repeated after five seconds at the earliest.
+- `Authorize` checks the `Authorization` header and one scope. `Inspect` only
+  returns what the issuer says about a token: active, client ID and scopes.
+- `ErrDenied` means that the token or scope is missing. `ErrUnavailable` means that
+  the issuer gave no clear answer, so grant nothing. Refused credentials of the
+  API itself also count as unavailable.
+- Inspections are never cached, so a revocation counts at once.
+
 ## Admin client
 
 The client manages users and clients of one realm in the
