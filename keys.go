@@ -61,7 +61,7 @@ func (t *throttle) run(ctx context.Context, now time.Time, work func(context.Con
 	}
 }
 
-type endpoints struct{ keys, userinfo string }
+type endpoints struct{ keys, userinfo, authorization, token, revocation, endSession, introspection string }
 
 // discovery holds the endpoints of a configured issuer. They are read once and
 // only accepted below the issuer.
@@ -75,7 +75,10 @@ var pathBelow = regexp.MustCompile(`^(/[A-Za-z0-9_-]+)+$`)
 
 func (c *Client) below(value any) (string, bool) {
 	url, ok := value.(string)
-	return url, ok && strings.HasPrefix(url, c.issuer) && pathBelow.MatchString(url[len(c.issuer):])
+	if !ok || !strings.HasPrefix(url, c.issuer) || !pathBelow.MatchString(url[len(c.issuer):]) {
+		return "", false
+	}
+	return url, true
 }
 
 func (c *Client) endpoints(ctx context.Context) (endpoints, error) {
@@ -100,7 +103,14 @@ func (c *Client) endpoints(ctx context.Context) (endpoints, error) {
 		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		d.known = &endpoints{keys, userinfo}
+		found := endpoints{keys: keys, userinfo: userinfo}
+		// These are empty when the issuer does not offer them below itself.
+		found.authorization, _ = c.below(data["authorization_endpoint"])
+		found.token, _ = c.below(data["token_endpoint"])
+		found.revocation, _ = c.below(data["revocation_endpoint"])
+		found.endSession, _ = c.below(data["end_session_endpoint"])
+		found.introspection, _ = c.below(data["introspection_endpoint"])
+		d.known = &found
 		return nil
 	})
 	if known := read(); known != nil {
